@@ -1,0 +1,655 @@
+//! Integration and conformance tests for `suyori-plugin-metadata-anidb`.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use http::{Request, Response, StatusCode, Uri};
+use http_body_util::Full;
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use suyori_contracts::buffa::{EnumValue, MessageField};
+use suyori_contracts::connectrpc::client::{ClientConfig, ServiceTransport};
+use suyori_contracts::connectrpc::{ConnectRpcService, ErrorCode, Protocol};
+use suyori_contracts::suyori::common::v1::{
+    AnimeFormat, EpisodeKind, ExternalId, MediaDomain, PageRequest, RelationType, ReleaseStatus,
+};
+use suyori_contracts::suyori::plugin::v1::{
+    BatchGetMediaMetadataRequest, GetEpisodesMetadataRequest, GetMediaMetadataRequest,
+    GetMetadataCapabilitiesRequest, GetRateLimitStatusRequest, MetadataPluginServiceClient,
+    PluginServiceClient, SearchMediaMetadataRequest,
+};
+use suyori_plugin_metadata_anidb::{AniDbConfig, build_router};
+use suyori_plugin_sdk::conformance::assert_plugin_conformance;
+use tokio::net::TcpListener;
+
+const SAMPLE_ANIME_1001_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<anime id="1001" restricted="false">
+  <type>TV Series</type>
+  <episodecount>12</episodecount>
+  <startdate>2023-04-07</startdate>
+  <enddate>2023-06-23</enddate>
+  <titles>
+    <title xml:lang="x-jat" type="main">Hoshizora Monogatari</title>
+    <title xml:lang="en" type="official">Starlight Chronicles</title>
+    <title xml:lang="ja" type="official">星空物語</title>
+    <title xml:lang="en" type="short">StarChron</title>
+  </titles>
+  <relatedanime>
+    <anime id="900" type="Prequel">Hoshizora Zero</anime>
+    <anime id="1002" type="Sequel">Hoshizora Monogatari: Second Season</anime>
+    <anime id="1003" type="Side Story">Hoshizora Gaiden</anime>
+    <anime id="1004" type="Spin-off">Hoshizora Chibi</anime>
+    <anime id="1005" type="Parent Story">Hoshizora Anthology</anime>
+    <anime id="1006" type="Summary">Hoshizora Recap</anime>
+    <anime id="1007" type="Alternative Setting">Hoshizora Parallel</anime>
+    <anime id="1008" type="Alternative Version">Hoshizora Director's Cut</anime>
+  </relatedanime>
+  <description>A journey across uncharted constellations.</description>
+  <picture>1001.jpg</picture>
+  <ratings>
+    <permanent count="4200">8.65</permanent>
+  </ratings>
+  <tags>
+    <tag id="1"><name>Sci-Fi</name></tag>
+    <tag id="2"><name>Adventure</name></tag>
+  </tags>
+  <creators>
+    <name id="10" type="Animation Work">Studio Polaris</name>
+    <name id="11" type="Direction">Director Name</name>
+  </creators>
+  <episodes>
+    <episode id="50001">
+      <epno type="1">1</epno>
+      <length>24</length>
+      <airdate>2023-04-07</airdate>
+      <title xml:lang="en">Departure</title>
+      <title xml:lang="x-jat">Tabidachi</title>
+      <title xml:lang="ja">旅立ち</title>
+      <summary>The crew launches into orbit.</summary>
+    </episode>
+    <episode id="50002">
+      <epno type="1">12</epno>
+      <length>25</length>
+      <airdate>2023-06-23</airdate>
+      <title xml:lang="en">Horizon</title>
+    </episode>
+    <episode id="50010">
+      <epno type="2">S1</epno>
+      <length>12</length>
+      <airdate>2023-07-01</airdate>
+      <title xml:lang="en">Bonus Epilogue</title>
+    </episode>
+    <episode id="50020">
+      <epno type="3">C1</epno>
+      <length>2</length>
+      <title xml:lang="en">Opening 1</title>
+    </episode>
+    <episode id="50030">
+      <epno type="4">T1</epno>
+      <length>1</length>
+      <title xml:lang="en">Teaser PV</title>
+    </episode>
+    <episode id="50040">
+      <epno type="5">P2</epno>
+      <length>3</length>
+      <title xml:lang="en">Mini Parody 2</title>
+    </episode>
+    <episode id="50050">
+      <epno type="6">O1</epno>
+      <length>5</length>
+      <title xml:lang="en">Staff Interview</title>
+    </episode>
+  </episodes>
+</anime>
+"#;
+
+const SAMPLE_ANIME_1002_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<anime id="1002" restricted="false">
+  <type>Movie</type>
+  <episodecount>1</episodecount>
+  <startdate>2024-09-15</startdate>
+  <enddate>2024-09-15</enddate>
+  <titles>
+    <title xml:lang="x-jat" type="main">Hoshizora Monogatari: Movie</title>
+    <title xml:lang="en" type="official">Starlight Chronicles: The Movie</title>
+  </titles>
+</anime>
+"#;
+
+const SAMPLE_TITLE_DUMP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<animetitles>
+  <anime aid="1001">
+    <title type="main" xml:lang="x-jat">Hoshizora Monogatari</title>
+    <title type="official" xml:lang="en">Starlight Chronicles</title>
+    <title type="official" xml:lang="ja">星空物語</title>
+  </anime>
+  <anime aid="1002">
+    <title type="main" xml:lang="x-jat">Hoshizora Monogatari: Movie</title>
+    <title type="official" xml:lang="en">Starlight Chronicles: The Movie</title>
+  </anime>
+  <anime aid="2005">
+    <title type="main" xml:lang="x-jat">Aoi Kaze</title>
+    <title type="official" xml:lang="en">Blue Wind</title>
+  </anime>
+</animetitles>
+"#;
+
+struct MockAniDbServer {
+    addr: SocketAddr,
+    hits: Arc<AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl MockAniDbServer {
+    async fn start(responses: HashMap<String, String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback mock AniDB");
+        let addr = listener.local_addr().expect("mock local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let responses = Arc::new(responses);
+        let hits_clone = Arc::clone(&hits);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let responses = Arc::clone(&responses);
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let responses = Arc::clone(&responses);
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let query = req.uri().query().unwrap_or_default();
+                            let params: HashMap<String, String> =
+                                url::form_urlencoded::parse(query.as_bytes())
+                                    .into_owned()
+                                    .collect();
+
+                            let valid_query = params.get("request").map(String::as_str)
+                                == Some("anime")
+                                && params.get("protover").map(String::as_str) == Some("1")
+                                && params.contains_key("client")
+                                && params.contains_key("clientver");
+
+                            let body = if !valid_query {
+                                "<error code=\"300\">Invalid query parameters</error>".to_owned()
+                            } else if let Some(aid) = params.get("aid") {
+                                responses
+                                    .get(aid)
+                                    .cloned()
+                                    .unwrap_or_else(|| "<error>Anime not found</error>".to_owned())
+                            } else {
+                                "<error>Missing aid</error>".to_owned()
+                            };
+
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/xml; charset=utf-8")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .expect("valid HTTP response"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        Self {
+            addr,
+            hits,
+            _task: task,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/httpapi", self.addr)
+    }
+}
+
+fn client_config() -> ClientConfig {
+    let uri: Uri = "http://localhost".parse().expect("valid synthetic URI");
+    ClientConfig::new(uri).with_protocol(Protocol::Connect)
+}
+
+fn anidb_ext_id(aid: &str) -> ExternalId {
+    ExternalId {
+        provider: "anidb".to_owned(),
+        domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
+        value: aid.to_owned(),
+        confidence: 1.0,
+        source_plugin_id: String::new(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn base_plugin_conformance_passes() {
+    let router = build_router(AniDbConfig::default());
+    assert_plugin_conformance(router)
+        .await
+        .expect("plugin-metadata-anidb must satisfy base conformance");
+}
+
+#[tokio::test]
+async fn mock_anidb_metadata_episodes_relations_and_caching() {
+    let mut responses = HashMap::new();
+    responses.insert("1001".to_owned(), SAMPLE_ANIME_1001_XML.to_owned());
+    responses.insert("1002".to_owned(), SAMPLE_ANIME_1002_XML.to_owned());
+    responses.insert(
+        "9999".to_owned(),
+        "<error code=\"500\">Banned</error>".to_owned(),
+    );
+    let mock = MockAniDbServer::start(responses).await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        ..AniDbConfig::default()
+    };
+
+    let router = build_router(config);
+    let transport = ServiceTransport::new(ConnectRpcService::new(router));
+    let client = MetadataPluginServiceClient::new(transport, client_config());
+
+    // 1. Capabilities
+    let caps = client
+        .get_metadata_capabilities(GetMetadataCapabilitiesRequest::default())
+        .await
+        .expect("GetMetadataCapabilities")
+        .into_view()
+        .to_owned_message()
+        .capabilities
+        .into_option()
+        .expect("capabilities present");
+    assert_eq!(
+        caps.supported_domains,
+        vec![EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)]
+    );
+    assert_eq!(caps.supported_id_providers, vec!["anidb"]);
+    assert!(caps.supports_episodes);
+    assert!(caps.supports_relations);
+    assert!(caps.supports_artwork);
+    assert!(!caps.supports_search);
+
+    // 2. GetMediaMetadata (preferred language ordering: en first)
+    let meta = client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            preferred_languages: vec!["en".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("GetMediaMetadata")
+        .into_view()
+        .to_owned_message()
+        .metadata
+        .into_option()
+        .expect("metadata present");
+
+    assert_eq!(
+        meta.domain,
+        EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)
+    );
+    assert_eq!(
+        meta.anime_format,
+        EnumValue::from(AnimeFormat::ANIME_FORMAT_TV)
+    );
+    assert_eq!(
+        meta.release_status,
+        EnumValue::from(ReleaseStatus::RELEASE_STATUS_FINISHED)
+    );
+    assert_eq!(meta.release_year, Some(2023));
+    assert_eq!(meta.total_episodes, Some(12));
+    assert_eq!(meta.runtime_seconds, Some(24 * 60));
+    assert_eq!(meta.studios, vec!["Studio Polaris"]);
+    assert_eq!(meta.tags, vec!["Sci-Fi", "Adventure"]);
+    assert!(!meta.is_adult);
+    assert_eq!(meta.artwork.len(), 1);
+    assert!(meta.artwork[0].url.ends_with("/1001.jpg"));
+
+    // Localized titles: en promoted first, x-jat mapped to ja-Latn, ja preserved.
+    assert_eq!(meta.titles[0].language, "en");
+    assert_eq!(meta.titles[0].value, "Starlight Chronicles");
+    assert!(
+        meta.titles
+            .iter()
+            .any(|t| t.language == "ja-Latn" && t.value == "Hoshizora Monogatari")
+    );
+    assert!(
+        meta.titles
+            .iter()
+            .any(|t| t.language == "ja" && t.value == "星空物語")
+    );
+
+    // Directed relations: all 8 relation types mapped cleanly.
+    let rel_map: HashMap<String, EnumValue<RelationType>> = meta
+        .relations
+        .iter()
+        .filter_map(|r| {
+            r.target_external_id
+                .as_option()
+                .map(|id| (id.value.clone(), r.relation_type))
+        })
+        .collect();
+    assert_eq!(
+        rel_map.get("900"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_PREQUEL))
+    );
+    assert_eq!(
+        rel_map.get("1002"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_SEQUEL))
+    );
+    assert_eq!(
+        rel_map.get("1003"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_SIDE_STORY))
+    );
+    assert_eq!(
+        rel_map.get("1004"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_SPIN_OFF))
+    );
+    assert_eq!(
+        rel_map.get("1005"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_PARENT))
+    );
+    assert_eq!(
+        rel_map.get("1006"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_SUMMARY))
+    );
+    assert_eq!(
+        rel_map.get("1007"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_ALTERNATIVE))
+    );
+    assert_eq!(
+        rel_map.get("1008"),
+        Some(&EnumValue::from(RelationType::RELATION_TYPE_ALTERNATIVE))
+    );
+
+    // 3. GetEpisodesMetadata reuses cached XML (zero extra upstream HTTP requests!)
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    let episodes = client
+        .get_episodes_metadata(GetEpisodesMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            preferred_languages: vec!["ja-Latn".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("GetEpisodesMetadata")
+        .into_view()
+        .to_owned_message()
+        .episodes;
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        1,
+        "GetEpisodesMetadata must reuse cached AniDB XML"
+    );
+    assert_eq!(episodes.len(), 7);
+
+    let summary: Vec<(EnumValue<EpisodeKind>, u32, Option<u32>)> = episodes
+        .iter()
+        .map(|ep| {
+            let r = ep.episode_ref.as_option().expect("episode_ref");
+            (r.kind, r.episode_number, r.absolute_number)
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR),
+                1,
+                Some(1)
+            ),
+            (
+                EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR),
+                12,
+                Some(12)
+            ),
+            (EnumValue::from(EpisodeKind::EPISODE_KIND_SPECIAL), 1, None),
+            (EnumValue::from(EpisodeKind::EPISODE_KIND_CREDIT), 1, None),
+            (EnumValue::from(EpisodeKind::EPISODE_KIND_TRAILER), 1, None),
+            (EnumValue::from(EpisodeKind::EPISODE_KIND_PARODY), 2, None),
+            (EnumValue::from(EpisodeKind::EPISODE_KIND_OTHER), 1, None),
+        ]
+    );
+    // Preferred language ja-Latn sorted first on episode 1.
+    assert_eq!(episodes[0].titles[0].language, "ja-Latn");
+    assert_eq!(episodes[0].titles[0].value, "Tabidachi");
+    assert_eq!(episodes[0].runtime_seconds, Some(24 * 60));
+
+    // 4. BatchGetMediaMetadata returns found items and skips NotFound gracefully.
+    let batch = client
+        .batch_get_media_metadata(BatchGetMediaMetadataRequest {
+            external_ids: vec![
+                anidb_ext_id("1001"),
+                anidb_ext_id("40404"),
+                anidb_ext_id("1002"),
+            ],
+            preferred_languages: vec![],
+            ..Default::default()
+        })
+        .await
+        .expect("BatchGetMediaMetadata")
+        .into_view()
+        .to_owned_message()
+        .items;
+    assert_eq!(batch.len(), 2);
+    assert_eq!(
+        batch[1].anime_format,
+        EnumValue::from(AnimeFormat::ANIME_FORMAT_MOVIE)
+    );
+
+    // 5. Upstream `<error code="500">Banned</error>` maps to ResourceExhausted.
+    let err = client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("9999")),
+            ..Default::default()
+        })
+        .await
+        .expect_err("banned error should fail");
+    assert_eq!(err.code, ErrorCode::ResourceExhausted);
+
+    // 6. Strict domain enforcement rejects non-Anime domains.
+    let domain_err = client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(ExternalId {
+                provider: "anidb".to_owned(),
+                domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_SHOW),
+                value: "1001".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect_err("SHOW domain should be rejected");
+    assert_eq!(domain_err.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn rate_limit_status_reflects_polite_window() {
+    let mut responses = HashMap::new();
+    responses.insert("1002".to_owned(), SAMPLE_ANIME_1002_XML.to_owned());
+    let mock = MockAniDbServer::start(responses).await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::from_secs(2),
+        ..AniDbConfig::default()
+    };
+
+    let router = build_router(config);
+    let svc = ConnectRpcService::new(router);
+    let plugin_client =
+        PluginServiceClient::new(ServiceTransport::new(svc.clone()), client_config());
+    let meta_client = MetadataPluginServiceClient::new(ServiceTransport::new(svc), client_config());
+
+    let before = plugin_client
+        .get_rate_limit_status(GetRateLimitStatusRequest::default())
+        .await
+        .expect("GetRateLimitStatus before")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(before.buckets.len(), 1);
+    assert_eq!(before.buckets[0].bucket_name, "anidb_http_api");
+    assert_eq!(before.buckets[0].limit, 1);
+    assert_eq!(before.buckets[0].remaining, 1);
+
+    meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1002")),
+            ..Default::default()
+        })
+        .await
+        .expect("fetch 1002");
+
+    let after = plugin_client
+        .get_rate_limit_status(GetRateLimitStatusRequest::default())
+        .await
+        .expect("GetRateLimitStatus after")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(after.buckets.len(), 1);
+    assert_eq!(after.buckets[0].remaining, 0);
+    assert!(after.buckets[0].reset_at.is_set());
+}
+
+#[tokio::test]
+async fn search_media_metadata_uses_local_gzipped_title_dump() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("suyori-anidb-test-{}-{}", std::process::id(), 1));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let gz_path = tmp_dir.join("anime-titles.xml.gz");
+    {
+        let file = std::fs::File::create(&gz_path).expect("create gz");
+        let mut encoder = GzEncoder::new(file, Compression::default());
+        encoder
+            .write_all(SAMPLE_TITLE_DUMP_XML.as_bytes())
+            .expect("write gz");
+        encoder.finish().expect("finish gz");
+    }
+
+    let config = AniDbConfig {
+        title_dump_file: Some(gz_path),
+        ..AniDbConfig::default()
+    };
+    let router = build_router(config);
+    let client = MetadataPluginServiceClient::new(
+        ServiceTransport::new(ConnectRpcService::new(router)),
+        client_config(),
+    );
+
+    let caps = client
+        .get_metadata_capabilities(GetMetadataCapabilitiesRequest::default())
+        .await
+        .expect("caps")
+        .into_view()
+        .to_owned_message()
+        .capabilities
+        .into_option()
+        .expect("capabilities");
+    assert!(caps.supports_search);
+
+    // Page 1 (size 1)
+    let page1 = client
+        .search_media_metadata(SearchMediaMetadataRequest {
+            domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
+            query: "starlight".to_owned(),
+            page: MessageField::some(PageRequest {
+                page_size: 1,
+                page_token: String::new(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("search page 1")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items[0].external_ids[0].value, "1001");
+    let page_meta = page1.page.into_option().expect("page response");
+    assert_eq!(page_meta.total_size, Some(2));
+    assert_eq!(page_meta.next_page_token, "1");
+
+    // Page 2
+    let page2 = client
+        .search_media_metadata(SearchMediaMetadataRequest {
+            domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
+            query: "starlight".to_owned(),
+            page: MessageField::some(PageRequest {
+                page_size: 1,
+                page_token: page_meta.next_page_token,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("search page 2")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].external_ids[0].value, "1002");
+    assert!(
+        page2
+            .page
+            .into_option()
+            .expect("page2 meta")
+            .next_page_token
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn anime_format_mappings_cover_all_anidb_types() {
+    use suyori_plugin_metadata_anidb::xml::{map_anime_format, parse_episode_number};
+
+    assert_eq!(map_anime_format("TV Series"), AnimeFormat::ANIME_FORMAT_TV);
+    assert_eq!(map_anime_format("Movie"), AnimeFormat::ANIME_FORMAT_MOVIE);
+    assert_eq!(map_anime_format("OVA"), AnimeFormat::ANIME_FORMAT_OVA);
+    assert_eq!(map_anime_format("Web"), AnimeFormat::ANIME_FORMAT_ONA);
+    assert_eq!(
+        map_anime_format("TV Special"),
+        AnimeFormat::ANIME_FORMAT_SPECIAL
+    );
+    assert_eq!(
+        map_anime_format("Music Video"),
+        AnimeFormat::ANIME_FORMAT_MUSIC
+    );
+
+    assert_eq!(parse_episode_number("1"), Some(1));
+    assert_eq!(parse_episode_number("01"), Some(1));
+    assert_eq!(parse_episode_number("S1"), Some(1));
+    assert_eq!(parse_episode_number("C1"), Some(1));
+    assert_eq!(parse_episode_number("T2"), Some(2));
+    assert_eq!(parse_episode_number("P3"), Some(3));
+    assert_eq!(parse_episode_number("O1"), Some(1));
+    assert_eq!(parse_episode_number("1-2"), Some(1));
+}
+
+#[test]
+fn config_debug_redacts_client_name() {
+    let cfg = AniDbConfig {
+        client_name: "supersecretclient".to_owned(),
+        ..AniDbConfig::default()
+    };
+    let rendered = format!("{cfg:?}");
+    assert!(!rendered.contains("supersecretclient"));
+    assert!(rendered.contains("[REDACTED]"));
+}

@@ -1,30 +1,31 @@
 //! ConnectRPC `PluginLifecycle` and `MetadataPluginService` implementation for AniDB.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Struct;
 use suyori_contracts::connectrpc::{
-    ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
+    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
 };
-use suyori_contracts::suyori::common::v1::{ExternalId, LocalizedText, MediaDomain, PageResponse};
+use suyori_contracts::suyori::common::v1::{ExternalId, MediaDomain};
 use suyori_contracts::suyori::plugin::v1::{
     BatchGetMediaMetadataRequest, BatchGetMediaMetadataResponse, GetEpisodesMetadataRequest,
     GetEpisodesMetadataResponse, GetMediaMetadataRequest, GetMediaMetadataResponse,
-    GetMetadataCapabilitiesRequest, GetMetadataCapabilitiesResponse, MediaMetadata,
-    MetadataCapabilities, MetadataPluginService, PluginCategory, PluginManifest, RateLimitBucket,
+    GetMetadataCapabilitiesRequest, GetMetadataCapabilitiesResponse, MetadataCapabilities,
+    MetadataPluginService, PluginCategory, PluginManifest, RateLimitBucket,
     SearchMediaMetadataRequest, SearchMediaMetadataResponse,
 };
 use suyori_plugin_sdk::{ConfigValidation, HealthReport, ManifestBuilder, PluginLifecycle};
-use tokio::sync::RwLock;
-use url::Url;
 
 use crate::AniDbError;
+use crate::cache::AnimeCache;
 use crate::config::{AniDbConfig, TitleIndexEntry, validate_declarative_config};
 use crate::rate_limit::PoliteRateLimiter;
-use crate::xml::{ParsedAnime, load_title_dump_file, parse_anime_xml, sort_by_preferred_languages};
+use crate::search::search_title_index;
+use crate::upstream::fetch_anime_upstream;
+use crate::xml::{
+    AnimeParseOptions, ParsedAnime, load_title_dump_file, sort_by_preferred_languages,
+};
 
 /// Canonical Suyori plugin manifest identifier for AniDB metadata.
 pub const PLUGIN_ID: &str = "metadata_anidb";
@@ -32,22 +33,13 @@ pub const PLUGIN_ID: &str = "metadata_anidb";
 /// Maximum batch size accepted by `BatchGetMediaMetadata`.
 pub const MAX_BATCH_SIZE: u32 = 25;
 
-const DEFAULT_SEARCH_PAGE_SIZE: usize = 20;
-const MAX_SEARCH_PAGE_SIZE: usize = 100;
-
-#[derive(Debug, Clone)]
-struct CachedAnime {
-    parsed: ParsedAnime,
-    fetched_at: Instant,
-}
-
 #[derive(Debug)]
 struct AniDbInner {
     manifest: PluginManifest,
     config: AniDbConfig,
     http: reqwest::Client,
     rate_limiter: PoliteRateLimiter,
-    cache: RwLock<HashMap<u32, CachedAnime>>,
+    cache: AnimeCache,
     title_index: Vec<TitleIndexEntry>,
     title_dump_warning: Option<String>,
 }
@@ -77,14 +69,21 @@ impl AniDbPlugin {
         title_index.sort_by_key(|entry| entry.aid);
 
         let manifest = build_manifest(&config)?;
+        let rate_limiter =
+            PoliteRateLimiter::with_ban_cooldown(config.min_request_interval, config.ban_cooldown);
+        let cache = AnimeCache::new(
+            config.cache_ttl,
+            config.max_cache_entries,
+            config.cache_dir.clone(),
+        );
 
         Ok(Self {
             inner: Arc::new(AniDbInner {
                 manifest,
-                rate_limiter: PoliteRateLimiter::new(config.min_request_interval),
                 config,
                 http,
-                cache: RwLock::new(HashMap::new()),
+                rate_limiter,
+                cache,
                 title_index,
                 title_dump_warning: None,
             }),
@@ -114,14 +113,21 @@ impl AniDbPlugin {
         title_index.sort_by_key(|entry| entry.aid);
 
         let manifest = build_manifest(&config).unwrap_or_else(|_| fallback_manifest(&config));
+        let rate_limiter =
+            PoliteRateLimiter::with_ban_cooldown(config.min_request_interval, config.ban_cooldown);
+        let cache = AnimeCache::new(
+            config.cache_ttl,
+            config.max_cache_entries,
+            config.cache_dir.clone(),
+        );
 
         Self {
             inner: Arc::new(AniDbInner {
                 manifest,
-                rate_limiter: PoliteRateLimiter::new(config.min_request_interval),
                 config,
                 http,
-                cache: RwLock::new(HashMap::new()),
+                rate_limiter,
+                cache,
                 title_index,
                 title_dump_warning,
             }),
@@ -129,60 +135,24 @@ impl AniDbPlugin {
     }
 
     async fn fetch_anime(&self, aid: u32) -> Result<ParsedAnime, ConnectError> {
-        // 1. Check in-memory TTL cache first.
-        if !self.inner.config.cache_ttl.is_zero() {
-            let cache = self.inner.cache.read().await;
-            if let Some(entry) = cache.get(&aid)
-                && entry.fetched_at.elapsed() < self.inner.config.cache_ttl
-            {
-                return Ok(entry.parsed.clone());
-            }
-        }
+        let parse_options = AnimeParseOptions {
+            include_spoiler_tags: self.inner.config.include_spoiler_tags,
+        };
+        let image_base_url = self.inner.config.image_base_url.as_str();
 
-        // 2. Enforce polite rate limit before hitting upstream AniDB.
-        self.inner.rate_limiter.acquire().await;
-
-        let url = build_anime_request_url(&self.inner.config, aid)?;
-        let response = self.inner.http.get(url).send().await.map_err(|err| {
-            ConnectError::unavailable(format!("AniDB HTTP request failed: {err}"))
-        })?;
-
-        let status = response.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(ConnectError::resource_exhausted(
-                "AniDB HTTP API returned HTTP 429 Too Many Requests",
-            ));
-        }
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(ConnectError::not_found(format!(
-                "AniDB anime `{aid}` not found"
-            )));
-        }
-        if !status.is_success() {
-            return Err(ConnectError::unavailable(format!(
-                "AniDB HTTP API returned status {status}"
-            )));
-        }
-
-        let body = response.text().await.map_err(|err| {
-            ConnectError::unavailable(format!("failed reading AniDB XML response: {err}"))
-        })?;
-
-        let parsed = parse_anime_xml(&body, &self.inner.config.image_base_url, PLUGIN_ID)
-            .map_err(anidb_error_to_connect)?;
-
-        if !self.inner.config.cache_ttl.is_zero() {
-            let mut cache = self.inner.cache.write().await;
-            cache.insert(
-                aid,
-                CachedAnime {
-                    parsed: parsed.clone(),
-                    fetched_at: Instant::now(),
-                },
-            );
-        }
-
-        Ok(parsed)
+        self.inner
+            .cache
+            .get_or_fetch(aid, image_base_url, PLUGIN_ID, parse_options, || {
+                fetch_anime_upstream(
+                    &self.inner.http,
+                    &self.inner.config,
+                    &self.inner.rate_limiter,
+                    aid,
+                    PLUGIN_ID,
+                    parse_options,
+                )
+            })
+            .await
     }
 }
 
@@ -192,8 +162,16 @@ impl PluginLifecycle for AniDbPlugin {
     }
 
     async fn health_check(&self) -> HealthReport {
-        let cached_entries = self.inner.cache.read().await.len();
-        let report = if let Some(warning) = &self.inner.title_dump_warning {
+        let cached_entries = self.inner.cache.memory_len();
+        let active_ban = self.inner.rate_limiter.check_ban().await;
+
+        let mut report = if let Some(ban) = &active_ban {
+            HealthReport::degraded(format!(
+                "AniDB ban circuit breaker active ({}s remaining): {}",
+                ban.remaining.as_secs(),
+                ban.reason
+            ))
+        } else if let Some(warning) = &self.inner.title_dump_warning {
             HealthReport::degraded(format!("title dump failed to load: {warning}"))
         } else if let Err(err) = self.inner.config.validate() {
             HealthReport::unhealthy(err.to_string())
@@ -201,7 +179,7 @@ impl PluginLifecycle for AniDbPlugin {
             HealthReport::healthy("ready")
         };
 
-        report
+        report = report
             .with_detail("base_url", self.inner.config.base_url.clone())
             .with_detail(
                 "min_interval_ms",
@@ -209,9 +187,20 @@ impl PluginLifecycle for AniDbPlugin {
             )
             .with_detail("cached_entries", cached_entries.to_string())
             .with_detail(
+                "disk_cache_enabled",
+                self.inner.cache.cache_dir().is_some().to_string(),
+            )
+            .with_detail("ban_active", active_ban.is_some().to_string())
+            .with_detail(
                 "title_index_entries",
                 self.inner.title_index.len().to_string(),
-            )
+            );
+
+        if let Some(ban) = active_ban {
+            report = report.with_detail("ban_remaining_secs", ban.remaining.as_secs().to_string());
+        }
+
+        report
     }
 
     async fn validate_config(&self, config: Option<&Struct>) -> ConfigValidation {
@@ -295,9 +284,7 @@ impl MetadataPluginService for AniDbPlugin {
                     );
                     items.push(parsed.metadata);
                 }
-                Err(err) if err.code == suyori_contracts::connectrpc::ErrorCode::NotFound => {
-                    continue;
-                }
+                Err(err) if err.code == ErrorCode::NotFound => continue,
                 Err(err) => return Err(err),
             }
         }
@@ -337,113 +324,8 @@ impl MetadataPluginService for AniDbPlugin {
         request: ServiceRequest<'_, SearchMediaMetadataRequest>,
     ) -> ServiceResult<impl Encodable<SearchMediaMetadataResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        if req.domain != EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)
-            && req.domain != EnumValue::from(MediaDomain::MEDIA_DOMAIN_UNSPECIFIED)
-        {
-            return Err(ConnectError::invalid_argument(
-                "metadata_anidb only supports MEDIA_DOMAIN_ANIME",
-            ));
-        }
-
-        let query = req.query.trim().to_ascii_lowercase();
-        if query.is_empty() {
-            return Err(ConnectError::invalid_argument("query must not be empty"));
-        }
-
-        let page_req = req.page.as_option();
-        let page_size = page_req
-            .map(|p| p.page_size as usize)
-            .filter(|s| *s > 0)
-            .unwrap_or(DEFAULT_SEARCH_PAGE_SIZE)
-            .min(MAX_SEARCH_PAGE_SIZE);
-        let offset = page_req
-            .map(|p| p.page_token.trim())
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                t.parse::<usize>().map_err(|_| {
-                    ConnectError::invalid_argument(format!("invalid page_token `{t}`"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(0);
-
-        let mut scored: Vec<(u8, &TitleIndexEntry)> = self
-            .inner
-            .title_index
-            .iter()
-            .filter_map(|entry| {
-                let best_rank = entry
-                    .titles
-                    .iter()
-                    .filter_map(|title| {
-                        let lower = title.value.to_ascii_lowercase();
-                        if lower == query {
-                            Some(0u8)
-                        } else if lower.starts_with(&query) {
-                            Some(1u8)
-                        } else if lower.contains(&query) {
-                            Some(2u8)
-                        } else {
-                            None
-                        }
-                    })
-                    .min()?;
-                Some((best_rank, entry))
-            })
-            .collect();
-
-        scored.sort_by_key(|(rank, entry)| (*rank, entry.aid));
-        let total_size = u64::try_from(scored.len()).unwrap_or(u64::MAX);
-
-        let slice_end = offset.saturating_add(page_size).min(scored.len());
-        let items: Vec<MediaMetadata> = if offset < scored.len() {
-            scored[offset..slice_end]
-                .iter()
-                .map(|(_, entry)| title_entry_to_metadata(entry))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let next_page_token = if slice_end < scored.len() {
-            slice_end.to_string()
-        } else {
-            String::new()
-        };
-
-        Ok(Response::new(SearchMediaMetadataResponse {
-            items,
-            page: MessageField::some(PageResponse {
-                next_page_token,
-                total_size: Some(total_size),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
-    }
-}
-
-fn title_entry_to_metadata(entry: &TitleIndexEntry) -> MediaMetadata {
-    MediaMetadata {
-        domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
-        external_ids: vec![ExternalId {
-            provider: "anidb".to_owned(),
-            domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
-            value: entry.aid.to_string(),
-            confidence: 1.0,
-            source_plugin_id: PLUGIN_ID.to_owned(),
-            ..Default::default()
-        }],
-        titles: entry
-            .titles
-            .iter()
-            .map(|t| LocalizedText {
-                language: t.language.clone(),
-                value: t.value.clone(),
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
+        let resp = search_title_index(&self.inner.title_index, &req, PLUGIN_ID)?;
+        Ok(Response::new(resp))
     }
 }
 
@@ -468,39 +350,6 @@ fn parse_anidb_external_id(ext_id: &ExternalId) -> Result<u32, ConnectError> {
         ));
     }
     Ok(aid)
-}
-
-fn build_anime_request_url(config: &AniDbConfig, aid: u32) -> Result<Url, ConnectError> {
-    let mut url = Url::parse(&config.base_url).map_err(|err| {
-        ConnectError::failed_precondition(format!("invalid AniDB base_url: {err}"))
-    })?;
-    let client_ver = config.client_version.to_string();
-    let proto_ver = config.proto_version.to_string();
-    let aid_str = aid.to_string();
-    url.query_pairs_mut()
-        .append_pair("request", "anime")
-        .append_pair("client", &config.client_name)
-        .append_pair("clientver", &client_ver)
-        .append_pair("protover", &proto_ver)
-        .append_pair("aid", &aid_str);
-    Ok(url)
-}
-
-fn anidb_error_to_connect(err: AniDbError) -> ConnectError {
-    match err {
-        AniDbError::ApiError { code, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("not found") {
-                ConnectError::not_found(message)
-            } else if code == Some(500) || lower.contains("banned") || lower.contains("limit") {
-                ConnectError::resource_exhausted(message)
-            } else {
-                ConnectError::unavailable(message)
-            }
-        }
-        AniDbError::XmlParse(msg) => ConnectError::internal(msg),
-        other => ConnectError::unavailable(other.to_string()),
-    }
 }
 
 fn build_manifest(config: &AniDbConfig) -> Result<PluginManifest, AniDbError> {

@@ -19,15 +19,17 @@ use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::connectrpc::client::{ClientConfig, ServiceTransport};
 use suyori_contracts::connectrpc::{ConnectRpcService, ErrorCode, Protocol};
 use suyori_contracts::suyori::common::v1::{
-    AnimeFormat, EpisodeKind, ExternalId, MediaDomain, PageRequest, RelationType, ReleaseStatus,
+    AnimeFormat, EpisodeKind, ExternalId, HealthState, MediaDomain, PageRequest, RelationType,
+    ReleaseStatus,
 };
 use suyori_contracts::suyori::plugin::v1::{
     BatchGetMediaMetadataRequest, GetEpisodesMetadataRequest, GetMediaMetadataRequest,
-    GetMetadataCapabilitiesRequest, GetRateLimitStatusRequest, MetadataPluginServiceClient,
-    PluginServiceClient, SearchMediaMetadataRequest,
+    GetMetadataCapabilitiesRequest, GetRateLimitStatusRequest, HealthCheckRequest,
+    MetadataPluginServiceClient, PluginServiceClient, SearchMediaMetadataRequest,
 };
-use suyori_plugin_metadata_anidb::{AniDbConfig, build_router};
-use suyori_plugin_sdk::conformance::assert_plugin_conformance;
+use suyori_plugin_metadata_anidb::{AniDbConfig, build_axum_router, build_router};
+use suyori_plugin_sdk::bind_axum;
+use suyori_plugin_sdk::conformance::{assert_plugin_conformance, assert_plugin_conformance_tcp};
 use tokio::net::TcpListener;
 
 const SAMPLE_ANIME_1001_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -59,7 +61,9 @@ const SAMPLE_ANIME_1001_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </ratings>
   <tags>
     <tag id="1"><name>Sci-Fi</name></tag>
-    <tag id="2"><name>Adventure</name></tag>
+    <tag id="2" localspoiler="false" globalspoiler="false"><name>Adventure</name></tag>
+    <tag id="3" localspoiler="true"><name>Local Plot Twist</name></tag>
+    <tag id="4" globalspoiler="true"><name>Global Ending Reveal</name></tag>
   </tags>
   <creators>
     <name id="10" type="Animation Work">Studio Polaris</name>
@@ -150,12 +154,21 @@ struct MockAniDbServer {
 
 impl MockAniDbServer {
     async fn start(responses: HashMap<String, String>) -> Self {
+        Self::start_with_options(responses, HashMap::new(), Duration::ZERO).await
+    }
+
+    async fn start_with_options(
+        responses: HashMap<String, String>,
+        status_overrides: HashMap<String, StatusCode>,
+        delay: Duration,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback mock AniDB");
         let addr = listener.local_addr().expect("mock local_addr");
         let hits = Arc::new(AtomicUsize::new(0));
         let responses = Arc::new(responses);
+        let status_overrides = Arc::new(status_overrides);
         let hits_clone = Arc::clone(&hits);
 
         let task = tokio::spawn(async move {
@@ -164,13 +177,18 @@ impl MockAniDbServer {
                     break;
                 };
                 let responses = Arc::clone(&responses);
+                let status_overrides = Arc::clone(&status_overrides);
                 let hits = Arc::clone(&hits_clone);
                 tokio::spawn(async move {
                     let service = service_fn(move |req: Request<Incoming>| {
                         let responses = Arc::clone(&responses);
+                        let status_overrides = Arc::clone(&status_overrides);
                         let hits = Arc::clone(&hits);
                         async move {
                             hits.fetch_add(1, Ordering::SeqCst);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                             let query = req.uri().query().unwrap_or_default();
                             let params: HashMap<String, String> =
                                 url::form_urlencoded::parse(query.as_bytes())
@@ -183,20 +201,27 @@ impl MockAniDbServer {
                                 && params.contains_key("client")
                                 && params.contains_key("clientver");
 
-                            let body = if !valid_query {
-                                "<error code=\"300\">Invalid query parameters</error>".to_owned()
+                            let (status, body) = if !valid_query {
+                                (
+                                    StatusCode::OK,
+                                    "<error code=\"300\">Invalid query parameters</error>"
+                                        .to_owned(),
+                                )
                             } else if let Some(aid) = params.get("aid") {
-                                responses
+                                let status =
+                                    status_overrides.get(aid).copied().unwrap_or(StatusCode::OK);
+                                let body = responses
                                     .get(aid)
                                     .cloned()
-                                    .unwrap_or_else(|| "<error>Anime not found</error>".to_owned())
+                                    .unwrap_or_else(|| "<error>Anime not found</error>".to_owned());
+                                (status, body)
                             } else {
-                                "<error>Missing aid</error>".to_owned()
+                                (StatusCode::OK, "<error>Missing aid</error>".to_owned())
                             };
 
                             Ok::<_, hyper::Error>(
                                 Response::builder()
-                                    .status(StatusCode::OK)
+                                    .status(status)
                                     .header("content-type", "application/xml; charset=utf-8")
                                     .body(Full::new(Bytes::from(body)))
                                     .expect("valid HTTP response"),
@@ -319,6 +344,7 @@ async fn mock_anidb_metadata_episodes_relations_and_caching() {
     assert_eq!(meta.runtime_seconds, Some(24 * 60));
     assert_eq!(meta.studios, vec!["Studio Polaris"]);
     assert_eq!(meta.tags, vec!["Sci-Fi", "Adventure"]);
+    assert_eq!(meta.community_score, Some(86.5));
     assert!(!meta.is_adult);
     assert_eq!(meta.artwork.len(), 1);
     assert!(meta.artwork[0].url.ends_with("/1001.jpg"));
@@ -652,4 +678,389 @@ fn config_debug_redacts_client_name() {
     let rendered = format!("{cfg:?}");
     assert!(!rendered.contains("supersecretclient"));
     assert!(rendered.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn axum_router_serves_healthz_and_conformance() {
+    let router = build_axum_router(AniDbConfig::default());
+    let bound = bind_axum("127.0.0.1:0".parse().expect("addr"), router)
+        .await
+        .expect("bind axum");
+    let addr = bound.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = bound
+            .serve_until(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    assert_plugin_conformance_tcp(addr)
+        .await
+        .expect("axum TCP conformance");
+
+    let healthz = reqwest::get(format!("http://{addr}/healthz"))
+        .await
+        .expect("GET /healthz");
+    assert_eq!(healthz.status(), StatusCode::OK);
+    let body = healthz.text().await.expect("healthz body");
+    assert!(body.contains("\"state\":\"healthy\""));
+
+    let _ = tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn single_flight_coalesces_five_concurrent_requests_into_one_http_call() {
+    let mut responses = HashMap::new();
+    responses.insert("1001".to_owned(), SAMPLE_ANIME_1001_XML.to_owned());
+    let mock =
+        MockAniDbServer::start_with_options(responses, HashMap::new(), Duration::from_millis(80))
+            .await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        ..AniDbConfig::default()
+    };
+    let svc = ConnectRpcService::new(build_router(config));
+
+    let mut handles = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let client =
+            MetadataPluginServiceClient::new(ServiceTransport::new(svc.clone()), client_config());
+        handles.push(tokio::spawn(async move {
+            client
+                .get_media_metadata(GetMediaMetadataRequest {
+                    external_id: MessageField::some(anidb_ext_id("1001")),
+                    ..Default::default()
+                })
+                .await
+                .expect("concurrent GetMediaMetadata")
+                .into_view()
+                .to_owned_message()
+                .metadata
+                .into_option()
+                .expect("metadata present")
+        }));
+    }
+
+    for handle in handles {
+        let meta = handle.await.expect("join concurrent caller");
+        assert_eq!(meta.external_ids[0].value, "1001");
+        assert_eq!(meta.tags, vec!["Sci-Fi", "Adventure"]);
+    }
+
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        1,
+        "5 concurrent requests for the same aid must issue exactly one upstream HTTP call"
+    );
+}
+
+#[tokio::test]
+async fn disk_cache_persists_across_new_plugin_instances_without_hitting_http() {
+    static DIR_COUNTER: AtomicUsize = AtomicUsize::new(100);
+    let dir_id = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let cache_dir = std::env::temp_dir().join(format!(
+        "suyori-anidb-cache-{}-{dir_id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let mut responses = HashMap::new();
+    responses.insert("1001".to_owned(), SAMPLE_ANIME_1001_XML.to_owned());
+    let mock = MockAniDbServer::start(responses).await;
+
+    // First plugin instance populates persistent disk cache.
+    let cfg1 = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        cache_dir: Some(cache_dir.clone()),
+        ..AniDbConfig::default()
+    };
+    let client1 = MetadataPluginServiceClient::new(
+        ServiceTransport::new(ConnectRpcService::new(build_router(cfg1))),
+        client_config(),
+    );
+    let meta1 = client1
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            ..Default::default()
+        })
+        .await
+        .expect("first fetch")
+        .into_view()
+        .to_owned_message()
+        .metadata
+        .into_option()
+        .expect("meta1");
+    assert_eq!(meta1.external_ids[0].value, "1001");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    assert!(cache_dir.join("anime-1001.xml").is_file());
+
+    // Brand-new plugin instance reads from disk cache with zero upstream HTTP calls.
+    let cfg2 = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        cache_dir: Some(cache_dir.clone()),
+        ..AniDbConfig::default()
+    };
+    let client2 = MetadataPluginServiceClient::new(
+        ServiceTransport::new(ConnectRpcService::new(build_router(cfg2))),
+        client_config(),
+    );
+    let meta2 = client2
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            ..Default::default()
+        })
+        .await
+        .expect("disk-cached fetch")
+        .into_view()
+        .to_owned_message()
+        .metadata
+        .into_option()
+        .expect("meta2");
+    assert_eq!(meta2.external_ids[0].value, "1001");
+    assert_eq!(meta2.community_score, Some(86.5));
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        1,
+        "new plugin instance must reuse fresh disk cache without hitting HTTP"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn ban_error_trips_circuit_breaker_and_fails_fast_without_hitting_http() {
+    let mut responses = HashMap::new();
+    responses.insert("1001".to_owned(), SAMPLE_ANIME_1001_XML.to_owned());
+    responses.insert("1002".to_owned(), SAMPLE_ANIME_1002_XML.to_owned());
+    responses.insert(
+        "9999".to_owned(),
+        "<error code=\"500\">Banned</error>".to_owned(),
+    );
+    let mock = MockAniDbServer::start(responses).await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        ban_cooldown: Duration::from_secs(600),
+        ..AniDbConfig::default()
+    };
+    let svc = ConnectRpcService::new(build_router(config));
+    let plugin_client =
+        PluginServiceClient::new(ServiceTransport::new(svc.clone()), client_config());
+    let meta_client = MetadataPluginServiceClient::new(ServiceTransport::new(svc), client_config());
+
+    // Pre-cache 1001 before ban.
+    meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            ..Default::default()
+        })
+        .await
+        .expect("pre-cache 1001");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+
+    // Trigger `<error code="500">Banned</error>` -> trips circuit breaker.
+    let err = meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("9999")),
+            ..Default::default()
+        })
+        .await
+        .expect_err("500 ban must fail");
+    assert_eq!(err.code, ErrorCode::ResourceExhausted);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+
+    // Subsequent uncached aid must fail fast WITHOUT hitting upstream HTTP!
+    let blocked = meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1002")),
+            ..Default::default()
+        })
+        .await
+        .expect_err("ban circuit breaker must block uncached upstream fetches");
+    assert_eq!(blocked.code, ErrorCode::ResourceExhausted);
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        2,
+        "ban circuit breaker must not hit upstream HTTP during cooldown"
+    );
+
+    // HealthCheck reports DEGRADED with ban_active=true.
+    let health = plugin_client
+        .health_check(HealthCheckRequest::default())
+        .await
+        .expect("HealthCheck during ban")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        health.state,
+        EnumValue::from(HealthState::HEALTH_STATE_DEGRADED)
+    );
+    assert_eq!(
+        health.details.get("ban_active").map(String::as_str),
+        Some("true")
+    );
+
+    // GetRateLimitStatus reports remaining=0 during ban cooldown.
+    let limits = plugin_client
+        .get_rate_limit_status(GetRateLimitStatusRequest::default())
+        .await
+        .expect("GetRateLimitStatus during ban")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(limits.buckets.len(), 1);
+    assert_eq!(limits.buckets[0].remaining, 0);
+
+    // Already-cached anime 1001 is still served from cache without touching upstream.
+    let cached = meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            ..Default::default()
+        })
+        .await
+        .expect("cached 1001 should still serve during ban");
+    assert_eq!(
+        cached
+            .into_view()
+            .to_owned_message()
+            .metadata
+            .into_option()
+            .expect("cached meta")
+            .external_ids[0]
+            .value,
+        "1001"
+    );
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn http_503_also_trips_ban_circuit_breaker() {
+    let mut statuses = HashMap::new();
+    statuses.insert("5030".to_owned(), StatusCode::SERVICE_UNAVAILABLE);
+    let mut responses = HashMap::new();
+    responses.insert("1002".to_owned(), SAMPLE_ANIME_1002_XML.to_owned());
+    let mock = MockAniDbServer::start_with_options(responses, statuses, Duration::ZERO).await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        ban_cooldown: Duration::from_secs(300),
+        ..AniDbConfig::default()
+    };
+    let meta_client = MetadataPluginServiceClient::new(
+        ServiceTransport::new(ConnectRpcService::new(build_router(config))),
+        client_config(),
+    );
+
+    let first = meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("5030")),
+            ..Default::default()
+        })
+        .await
+        .expect_err("503 fails");
+    assert_eq!(first.code, ErrorCode::Unavailable);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+
+    let second = meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1002")),
+            ..Default::default()
+        })
+        .await
+        .expect_err("subsequent call blocked by cooldown");
+    assert_eq!(second.code, ErrorCode::ResourceExhausted);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn spoiler_filtering_and_rating_normalization() {
+    use suyori_plugin_metadata_anidb::xml::{
+        AnimeParseOptions, normalize_rating, parse_anime_xml, parse_anime_xml_with_options,
+    };
+
+    let default_parsed = parse_anime_xml(
+        SAMPLE_ANIME_1001_XML,
+        "https://cdn.anidb.net/images/main",
+        "metadata_anidb",
+    )
+    .expect("parse default");
+    assert_eq!(default_parsed.metadata.tags, vec!["Sci-Fi", "Adventure"]);
+    assert_eq!(default_parsed.metadata.community_score, Some(86.5));
+
+    let with_spoilers = parse_anime_xml_with_options(
+        SAMPLE_ANIME_1001_XML,
+        "https://cdn.anidb.net/images/main",
+        "metadata_anidb",
+        AnimeParseOptions {
+            include_spoiler_tags: true,
+        },
+    )
+    .expect("parse with spoilers");
+    assert_eq!(
+        with_spoilers.metadata.tags,
+        vec![
+            "Sci-Fi",
+            "Adventure",
+            "Local Plot Twist",
+            "Global Ending Reveal"
+        ]
+    );
+
+    assert_eq!(normalize_rating(8.65), Some(86.5));
+    assert_eq!(normalize_rating(10.0), Some(100.0));
+    assert_eq!(normalize_rating(0.0), None);
+    assert_eq!(normalize_rating(-1.0), None);
+    assert_eq!(normalize_rating(f32::NAN), None);
+}
+
+#[tokio::test]
+async fn memory_cache_enforces_max_entries_bound() {
+    let mut responses = HashMap::new();
+    responses.insert("1001".to_owned(), SAMPLE_ANIME_1001_XML.to_owned());
+    responses.insert("1002".to_owned(), SAMPLE_ANIME_1002_XML.to_owned());
+    responses.insert(
+        "1003".to_owned(),
+        SAMPLE_ANIME_1002_XML.replace("id=\"1002\"", "id=\"1003\""),
+    );
+    let mock = MockAniDbServer::start(responses).await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        max_cache_entries: 2,
+        ..AniDbConfig::default()
+    };
+    let svc = ConnectRpcService::new(build_router(config));
+    let plugin_client =
+        PluginServiceClient::new(ServiceTransport::new(svc.clone()), client_config());
+    let meta_client = MetadataPluginServiceClient::new(ServiceTransport::new(svc), client_config());
+
+    for aid in ["1001", "1002", "1003"] {
+        meta_client
+            .get_media_metadata(GetMediaMetadataRequest {
+                external_id: MessageField::some(anidb_ext_id(aid)),
+                ..Default::default()
+            })
+            .await
+            .expect("fetch aid");
+    }
+
+    let health = plugin_client
+        .health_check(HealthCheckRequest::default())
+        .await
+        .expect("HealthCheck")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        health.details.get("cached_entries").map(String::as_str),
+        Some("2")
+    );
 }

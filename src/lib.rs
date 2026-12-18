@@ -2,14 +2,17 @@
 //!
 //! Translates AniDB HTTP XML API responses and optional local `anime-titles.xml` dumps into
 //! `suyori.plugin.v1.MetadataPluginService` for the `Anime` domain while enforcing polite
-//! rate limiting.
+//! rate limiting, single-flight deduplication, optional disk caching, and ban cooldowns.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cache;
 pub mod config;
 pub mod rate_limit;
+mod search;
 pub mod service;
+mod upstream;
 pub mod xml;
 
 use std::sync::Arc;
@@ -69,4 +72,21 @@ pub fn build_router(config: AniDbConfig) -> Router {
     PluginServer::with_lifecycle(plugin.clone())
         .register(|router| Arc::new(plugin).register(router))
         .into_router()
+}
+
+/// Build a validated [`suyori_plugin_sdk::axum::Router`] serving `GET /healthz` alongside
+/// `PluginService` and `MetadataPluginService`.
+pub fn try_build_axum_router(
+    config: AniDbConfig,
+) -> Result<suyori_plugin_sdk::axum::Router, AniDbError> {
+    Ok(try_build_server(config)?.into_axum_router())
+}
+
+/// Build an infallible [`suyori_plugin_sdk::axum::Router`] serving `GET /healthz` alongside
+/// `PluginService` and `MetadataPluginService` for multiplexed hosts.
+pub fn build_axum_router(config: AniDbConfig) -> suyori_plugin_sdk::axum::Router {
+    let plugin = AniDbPlugin::new_infallible(config);
+    PluginServer::with_lifecycle(plugin.clone())
+        .register(|router| Arc::new(plugin).register(router))
+        .into_axum_router()
 }

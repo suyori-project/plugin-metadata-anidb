@@ -28,8 +28,14 @@ pub const DEFAULT_MIN_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 /// Default HTTP request timeout.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Default in-memory anime XML cache TTL (24 hours, aligned with AniDB API guidelines).
+/// Default anime XML cache TTL (24 hours, aligned with AniDB API guidelines).
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(86_400);
+
+/// Default upper bound on cached parsed anime documents retained in memory.
+pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
+
+/// Default ban circuit breaker cooldown (1 hour) after `<error code="500">` or HTTP 429/503.
+pub const DEFAULT_BAN_COOLDOWN: Duration = Duration::from_secs(3600);
 
 /// Default AniDB CDN base URL for anime poster artwork.
 pub const DEFAULT_IMAGE_BASE_URL: &str = "https://cdn.anidb.net/images/main/";
@@ -69,8 +75,19 @@ pub struct AniDbConfig {
     pub min_request_interval: Duration,
     /// Outbound HTTP request timeout.
     pub request_timeout: Duration,
-    /// In-memory TTL for cached parsed anime documents.
+    /// TTL for cached anime XML documents (in-memory and optional disk cache).
     pub cache_ttl: Duration,
+    /// Optional persistent directory for caching raw AniDB XML responses across restarts
+    /// (`ANIDB_CACHE_DIR` / `SUYORI_ANIDB_CACHE_DIR`).
+    pub cache_dir: Option<PathBuf>,
+    /// Maximum number of parsed anime documents held in the in-memory cache before eviction.
+    pub max_cache_entries: usize,
+    /// Cooldown duration after AniDB returns `<error code="500">Banned</error>` or HTTP 429/503
+    /// (`ANIDB_BAN_COOLDOWN_SECS` / `SUYORI_ANIDB_BAN_COOLDOWN_SECS`).
+    pub ban_cooldown: Duration,
+    /// Whether to include spoiler-flagged tags (`localspoiler="true"` / `globalspoiler="true"`).
+    /// Defaults to `false`.
+    pub include_spoiler_tags: bool,
     /// Base URL used to resolve `<picture>` filenames into full artwork URLs.
     pub image_base_url: String,
     /// Optional local path to an AniDB `anime-titles.xml` or `.xml.gz` dump for search.
@@ -91,6 +108,10 @@ impl fmt::Debug for AniDbConfig {
             .field("min_request_interval", &self.min_request_interval)
             .field("request_timeout", &self.request_timeout)
             .field("cache_ttl", &self.cache_ttl)
+            .field("cache_dir", &self.cache_dir)
+            .field("max_cache_entries", &self.max_cache_entries)
+            .field("ban_cooldown", &self.ban_cooldown)
+            .field("include_spoiler_tags", &self.include_spoiler_tags)
             .field("image_base_url", &self.image_base_url)
             .field("title_dump_file", &self.title_dump_file)
             .field("in_memory_titles_len", &self.in_memory_titles.len())
@@ -109,6 +130,10 @@ impl Default for AniDbConfig {
             min_request_interval: DEFAULT_MIN_REQUEST_INTERVAL,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             cache_ttl: DEFAULT_CACHE_TTL,
+            cache_dir: None,
+            max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
+            ban_cooldown: DEFAULT_BAN_COOLDOWN,
+            include_spoiler_tags: false,
             image_base_url: DEFAULT_IMAGE_BASE_URL.to_owned(),
             title_dump_file: None,
             in_memory_titles: Vec::new(),
@@ -126,57 +151,56 @@ impl AniDbConfig {
     pub fn from_env() -> Result<Self, AniDbError> {
         let mut cfg = Self::default();
 
-        if let Ok(base_url) = std::env::var("SUYORI_ANIDB_BASE_URL")
-            && !base_url.trim().is_empty()
-        {
-            cfg.base_url = base_url.trim().to_owned();
+        if let Some(base_url) = env_non_empty(&["SUYORI_ANIDB_BASE_URL"]) {
+            cfg.base_url = base_url;
         }
 
-        if let Ok(secret_uri) = std::env::var("SUYORI_ANIDB_CLIENT_FILE")
-            && !secret_uri.trim().is_empty()
-        {
-            let secret = read_secret_file(secret_uri.trim())?;
+        if let Some(secret_uri) = env_non_empty(&["SUYORI_ANIDB_CLIENT_FILE"]) {
+            let secret = read_secret_file(&secret_uri)?;
             cfg.client_name = secret.expose().to_owned();
-        } else if let Ok(client) = std::env::var("SUYORI_ANIDB_CLIENT")
-            && !client.trim().is_empty()
-        {
-            cfg.client_name = client.trim().to_owned();
+        } else if let Some(client) = env_non_empty(&["SUYORI_ANIDB_CLIENT"]) {
+            cfg.client_name = client;
         }
 
-        if let Ok(raw) = std::env::var("SUYORI_ANIDB_CLIENT_VER")
-            && !raw.trim().is_empty()
-        {
-            cfg.client_version = raw.trim().parse::<u32>().map_err(|err| {
-                AniDbError::Config(format!("invalid SUYORI_ANIDB_CLIENT_VER `{raw}`: {err}"))
-            })?;
+        if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_CLIENT_VER"]) {
+            cfg.client_version = parse_u32_env("SUYORI_ANIDB_CLIENT_VER", &raw)?;
         }
 
-        if let Ok(raw) = std::env::var("SUYORI_ANIDB_MIN_INTERVAL_MS")
-            && !raw.trim().is_empty()
-        {
-            let ms = raw.trim().parse::<u64>().map_err(|err| {
-                AniDbError::Config(format!(
-                    "invalid SUYORI_ANIDB_MIN_INTERVAL_MS `{raw}`: {err}"
-                ))
-            })?;
+        if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_MIN_INTERVAL_MS"]) {
+            let ms = parse_u64_env("SUYORI_ANIDB_MIN_INTERVAL_MS", &raw)?;
             cfg.min_request_interval = Duration::from_millis(ms);
         }
 
-        if let Ok(raw) = std::env::var("SUYORI_ANIDB_CACHE_TTL_SECS")
-            && !raw.trim().is_empty()
-        {
-            let secs = raw.trim().parse::<u64>().map_err(|err| {
-                AniDbError::Config(format!(
-                    "invalid SUYORI_ANIDB_CACHE_TTL_SECS `{raw}`: {err}"
-                ))
-            })?;
+        if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_CACHE_TTL_SECS"]) {
+            let secs = parse_u64_env("SUYORI_ANIDB_CACHE_TTL_SECS", &raw)?;
             cfg.cache_ttl = Duration::from_secs(secs);
         }
 
-        if let Ok(raw) = std::env::var("SUYORI_ANIDB_TITLES_FILE")
-            && !raw.trim().is_empty()
+        if let Some(dir) = env_non_empty(&["SUYORI_ANIDB_CACHE_DIR", "ANIDB_CACHE_DIR"]) {
+            cfg.cache_dir = Some(PathBuf::from(dir));
+        }
+
+        if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_MAX_CACHE_ENTRIES"]) {
+            cfg.max_cache_entries = raw.parse::<usize>().map_err(|err| {
+                AniDbError::Config(format!(
+                    "invalid SUYORI_ANIDB_MAX_CACHE_ENTRIES `{raw}`: {err}"
+                ))
+            })?;
+        }
+
+        if let Some(raw) =
+            env_non_empty(&["SUYORI_ANIDB_BAN_COOLDOWN_SECS", "ANIDB_BAN_COOLDOWN_SECS"])
         {
-            cfg.title_dump_file = Some(PathBuf::from(raw.trim()));
+            let secs = parse_u64_env("ANIDB_BAN_COOLDOWN_SECS", &raw)?;
+            cfg.ban_cooldown = Duration::from_secs(secs);
+        }
+
+        if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_INCLUDE_SPOILER_TAGS"]) {
+            cfg.include_spoiler_tags = parse_bool_env("SUYORI_ANIDB_INCLUDE_SPOILER_TAGS", &raw)?;
+        }
+
+        if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_TITLES_FILE"]) {
+            cfg.title_dump_file = Some(PathBuf::from(raw));
         }
 
         cfg.validate()?;
@@ -205,6 +229,11 @@ impl AniDbConfig {
         if self.proto_version == 0 {
             return Err(AniDbError::Config(
                 "proto_version must be greater than zero".into(),
+            ));
+        }
+        if self.max_cache_entries == 0 && !self.cache_ttl.is_zero() {
+            return Err(AniDbError::Config(
+                "max_cache_entries must be greater than zero when caching is enabled".into(),
             ));
         }
         Ok(())
@@ -283,5 +312,55 @@ pub fn validate_declarative_config(config: Option<&Struct>) -> ConfigValidation 
         }
     }
 
+    if let Some(val) = cfg.fields.get("cache_dir") {
+        match &val.kind {
+            Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {}
+            _ => {
+                result = result.with_error("cache_dir must be a non-empty string");
+            }
+        }
+    }
+
+    if let Some(val) = cfg.fields.get("ban_cooldown_secs") {
+        match &val.kind {
+            Some(Kind::NumberValue(secs)) if *secs >= 0.0 && secs.is_finite() => {}
+            _ => {
+                result = result.with_error("ban_cooldown_secs must be a non-negative number");
+            }
+        }
+    }
+
     result
+}
+
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_u32_env(name: &str, raw: &str) -> Result<u32, AniDbError> {
+    raw.parse::<u32>()
+        .map_err(|err| AniDbError::Config(format!("invalid {name} `{raw}`: {err}")))
+}
+
+fn parse_u64_env(name: &str, raw: &str) -> Result<u64, AniDbError> {
+    raw.parse::<u64>()
+        .map_err(|err| AniDbError::Config(format!("invalid {name} `{raw}`: {err}")))
+}
+
+fn parse_bool_env(name: &str, raw: &str) -> Result<bool, AniDbError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(AniDbError::Config(format!(
+            "invalid {name} `{raw}`: expected true or false"
+        ))),
+    }
 }

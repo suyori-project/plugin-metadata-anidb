@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use suyori_contracts::connectrpc::{ConnectError, ErrorCode};
 use tokio::sync::OnceCell;
 
+use crate::config::DEFAULT_MAX_NEGATIVE_CACHE_ENTRIES;
 use crate::xml::{AnimeParseOptions, ParsedAnime, parse_anime_xml_with_options};
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -82,20 +83,32 @@ impl Drop for InFlightGuard {
 #[derive(Debug)]
 pub struct AnimeCache {
     cache_ttl: Duration,
+    negative_cache_ttl: Duration,
     max_entries: usize,
     cache_dir: Option<PathBuf>,
     memory: Mutex<HashMap<u32, CachedEntry>>,
+    negative: Mutex<HashMap<u32, Instant>>,
+    stale_hits: AtomicU64,
     in_flight: Arc<Mutex<InFlightMap>>,
 }
 
 impl AnimeCache {
-    /// Construct a new anime cache with TTL, in-memory entry cap, and optional persistent disk dir.
-    pub fn new(cache_ttl: Duration, max_entries: usize, cache_dir: Option<PathBuf>) -> Self {
+    /// Construct a new anime cache with TTL, negative TTL, in-memory entry cap, and optional
+    /// persistent disk dir.
+    pub fn new(
+        cache_ttl: Duration,
+        negative_cache_ttl: Duration,
+        max_entries: usize,
+        cache_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             cache_ttl,
+            negative_cache_ttl,
             max_entries,
             cache_dir,
             memory: Mutex::new(HashMap::new()),
+            negative: Mutex::new(HashMap::new()),
+            stale_hits: AtomicU64::new(0),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -106,6 +119,18 @@ impl AnimeCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// Number of missing IDs currently retained in the negative cache.
+    pub fn negative_len(&self) -> usize {
+        let mut map = self.negative.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, cached_at| cached_at.elapsed() < self.negative_cache_ttl);
+        map.len()
+    }
+
+    /// Total number of requests served from stale cache entries during upstream failures.
+    pub fn stale_hits(&self) -> u64 {
+        self.stale_hits.load(Ordering::Relaxed)
     }
 
     /// Optional configured persistent disk cache directory.
@@ -130,6 +155,11 @@ impl AnimeCache {
         if let Some(hit) = self.get_memory(aid) {
             return Ok(hit);
         }
+        if self.is_negative_cached(aid) {
+            return Err(ConnectError::not_found(format!(
+                "AniDB anime `{aid}` not found (negative cached)"
+            )));
+        }
 
         let (cell, guard) = {
             let mut map = self
@@ -150,9 +180,15 @@ impl AnimeCache {
                 if let Some(hit) = self.get_memory(aid) {
                     return Ok(hit);
                 }
+                if self.is_negative_cached(aid) {
+                    return Err(CachedFetchError::new(
+                        ErrorCode::NotFound,
+                        format!("AniDB anime `{aid}` not found (negative cached)"),
+                    ));
+                }
 
-                if let Some((parsed, age)) = self
-                    .read_disk(aid, image_base_url, source_plugin_id, parse_options)
+                if let Some((parsed, age, false)) = self
+                    .read_disk(aid, image_base_url, source_plugin_id, parse_options, false)
                     .await
                 {
                     let fetched_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
@@ -160,10 +196,48 @@ impl AnimeCache {
                     return Ok(parsed);
                 }
 
-                let (raw_xml, parsed) = fetch_upstream().await?;
-                self.write_disk(aid, &raw_xml).await;
-                self.insert_memory(aid, parsed.clone(), Instant::now());
-                Ok(parsed)
+                match fetch_upstream().await {
+                    Ok((raw_xml, parsed)) => {
+                        self.remove_negative(aid);
+                        self.write_disk(aid, &raw_xml).await;
+                        self.insert_memory(aid, parsed.clone(), Instant::now());
+                        Ok(parsed)
+                    }
+                    Err(err) if err.code == ErrorCode::NotFound => {
+                        self.insert_negative(aid);
+                        Err(err)
+                    }
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            ErrorCode::Unavailable | ErrorCode::ResourceExhausted
+                        ) =>
+                    {
+                        if let Some(stale) = self.get_stale_memory(aid) {
+                            self.stale_hits.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                aid,
+                                error = %err.message,
+                                "serving stale in-memory AniDB cache entry after upstream error"
+                            );
+                            return Ok(stale);
+                        }
+                        if let Some((stale, _, _)) = self
+                            .read_disk(aid, image_base_url, source_plugin_id, parse_options, true)
+                            .await
+                        {
+                            self.stale_hits.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                aid,
+                                error = %err.message,
+                                "serving stale on-disk AniDB cache entry after upstream error"
+                            );
+                            return Ok(stale);
+                        }
+                        Err(err)
+                    }
+                    Err(err) => Err(err),
+                }
             })
             .await
             .clone();
@@ -172,18 +246,61 @@ impl AnimeCache {
         result.map_err(CachedFetchError::into_connect_error)
     }
 
+    fn is_negative_cached(&self, aid: u32) -> bool {
+        if self.negative_cache_ttl.is_zero() {
+            return false;
+        }
+        let mut map = self.negative.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(cached_at) = map.get(&aid) else {
+            return false;
+        };
+        if cached_at.elapsed() >= self.negative_cache_ttl {
+            map.remove(&aid);
+            return false;
+        }
+        true
+    }
+
+    fn insert_negative(&self, aid: u32) {
+        if self.negative_cache_ttl.is_zero() {
+            return;
+        }
+        let mut map = self.negative.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= DEFAULT_MAX_NEGATIVE_CACHE_ENTRIES && !map.contains_key(&aid) {
+            map.retain(|_, cached_at| cached_at.elapsed() < self.negative_cache_ttl);
+        }
+        if map.len() >= DEFAULT_MAX_NEGATIVE_CACHE_ENTRIES
+            && !map.contains_key(&aid)
+            && let Some(oldest) = map.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+        map.insert(aid, Instant::now());
+    }
+
+    fn remove_negative(&self, aid: u32) {
+        let mut map = self.negative.lock().unwrap_or_else(PoisonError::into_inner);
+        map.remove(&aid);
+    }
+
     fn get_memory(&self, aid: u32) -> Option<ParsedAnime> {
         if self.cache_ttl.is_zero() || self.max_entries == 0 {
             return None;
         }
         let mut map = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_expired = map
-            .get(&aid)
-            .is_some_and(|entry| entry.fetched_at.elapsed() >= self.cache_ttl);
-        if is_expired {
-            map.remove(&aid);
+        let entry = map.get_mut(&aid)?;
+        if entry.fetched_at.elapsed() >= self.cache_ttl {
             return None;
         }
+        entry.last_accessed = Instant::now();
+        Some(entry.parsed.clone())
+    }
+
+    fn get_stale_memory(&self, aid: u32) -> Option<ParsedAnime> {
+        if self.max_entries == 0 {
+            return None;
+        }
+        let mut map = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = map.get_mut(&aid)?;
         entry.last_accessed = Instant::now();
         Some(entry.parsed.clone())
@@ -230,17 +347,20 @@ impl AnimeCache {
         image_base_url: &str,
         source_plugin_id: &str,
         parse_options: AnimeParseOptions,
-    ) -> Option<(ParsedAnime, Duration)> {
-        if self.cache_ttl.is_zero() {
+        allow_stale: bool,
+    ) -> Option<(ParsedAnime, Duration, bool)> {
+        if !allow_stale && self.cache_ttl.is_zero() {
             return None;
         }
         let path = self.disk_path(aid)?;
         let meta = tokio::fs::metadata(&path).await.ok()?;
         let modified = meta.modified().ok()?;
-        let age = match SystemTime::now().duration_since(modified) {
-            Ok(age) if age < self.cache_ttl => age,
+        let (age, is_stale) = match SystemTime::now().duration_since(modified) {
+            Ok(age) if age < self.cache_ttl => (age, false),
+            Ok(age) if allow_stale => (age, true),
             Ok(_) => return None,
-            Err(skew) if skew.duration() <= Duration::from_secs(5) => Duration::ZERO,
+            Err(skew) if skew.duration() <= Duration::from_secs(5) => (Duration::ZERO, false),
+            Err(_) if allow_stale => (Duration::ZERO, true),
             Err(_) => return None,
         };
 
@@ -251,7 +371,7 @@ impl AnimeCache {
             source_plugin_id,
             parse_options,
         ) {
-            Ok(parsed) => Some((parsed, age)),
+            Ok(parsed) => Some((parsed, age, is_stale)),
             Err(err) => {
                 tracing::warn!(
                     aid,

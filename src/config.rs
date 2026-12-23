@@ -37,6 +37,12 @@ pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
 /// Default ban circuit breaker cooldown (1 hour) after `<error code="500">` or HTTP 429/503.
 pub const DEFAULT_BAN_COOLDOWN: Duration = Duration::from_secs(3600);
 
+/// Default negative cache TTL (5 minutes) for missing AniDB anime IDs (`NotFound`).
+pub const DEFAULT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Default upper bound on negative cache entries retained in memory.
+pub const DEFAULT_MAX_NEGATIVE_CACHE_ENTRIES: usize = 1024;
+
 /// Default AniDB CDN base URL for anime poster artwork.
 pub const DEFAULT_IMAGE_BASE_URL: &str = "https://cdn.anidb.net/images/main/";
 
@@ -77,6 +83,8 @@ pub struct AniDbConfig {
     pub request_timeout: Duration,
     /// TTL for cached anime XML documents (in-memory and optional disk cache).
     pub cache_ttl: Duration,
+    /// TTL for negative-cached `NotFound` anime IDs to avoid wasting rate budget.
+    pub negative_cache_ttl: Duration,
     /// Optional persistent directory for caching raw AniDB XML responses across restarts
     /// (`ANIDB_CACHE_DIR` / `SUYORI_ANIDB_CACHE_DIR`).
     pub cache_dir: Option<PathBuf>,
@@ -108,6 +116,7 @@ impl fmt::Debug for AniDbConfig {
             .field("min_request_interval", &self.min_request_interval)
             .field("request_timeout", &self.request_timeout)
             .field("cache_ttl", &self.cache_ttl)
+            .field("negative_cache_ttl", &self.negative_cache_ttl)
             .field("cache_dir", &self.cache_dir)
             .field("max_cache_entries", &self.max_cache_entries)
             .field("ban_cooldown", &self.ban_cooldown)
@@ -130,6 +139,7 @@ impl Default for AniDbConfig {
             min_request_interval: DEFAULT_MIN_REQUEST_INTERVAL,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             cache_ttl: DEFAULT_CACHE_TTL,
+            negative_cache_ttl: DEFAULT_NEGATIVE_CACHE_TTL,
             cache_dir: None,
             max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
             ban_cooldown: DEFAULT_BAN_COOLDOWN,
@@ -174,6 +184,11 @@ impl AniDbConfig {
         if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_CACHE_TTL_SECS"]) {
             let secs = parse_u64_env("SUYORI_ANIDB_CACHE_TTL_SECS", &raw)?;
             cfg.cache_ttl = Duration::from_secs(secs);
+        }
+
+        if let Some(raw) = env_non_empty(&["SUYORI_ANIDB_NEGATIVE_CACHE_TTL_SECS"]) {
+            let secs = parse_u64_env("SUYORI_ANIDB_NEGATIVE_CACHE_TTL_SECS", &raw)?;
+            cfg.negative_cache_ttl = Duration::from_secs(secs);
         }
 
         if let Some(dir) = env_non_empty(&["SUYORI_ANIDB_CACHE_DIR", "ANIDB_CACHE_DIR"]) {
@@ -221,6 +236,14 @@ impl AniDbConfig {
         if self.client_name.trim().is_empty() {
             return Err(AniDbError::Config("client_name must not be empty".into()));
         }
+        if self.client_name.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '?' | '&' | '=' | '/' | '#')
+        }) {
+            return Err(AniDbError::Config(
+                "client_name must not contain whitespace, control, or URL delimiter characters"
+                    .into(),
+            ));
+        }
         if self.client_version == 0 {
             return Err(AniDbError::Config(
                 "client_version must be greater than zero".into(),
@@ -237,6 +260,19 @@ impl AniDbConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Return a warning if `client_name` does not match AniDB's lowercase alphanumeric convention.
+    pub fn client_name_warning(&self) -> Option<&'static str> {
+        if !self
+            .client_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            Some("AniDB client_name is normally lowercase ASCII letters and digits")
+        } else {
+            None
+        }
     }
 
     /// Extract the `host[:port]` hint for `PluginManifest.egress_hosts_hint`.

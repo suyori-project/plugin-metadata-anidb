@@ -75,6 +75,17 @@ pub fn parse_episode_number(raw: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
+/// Normalize a numeric AniDB identifier by trimming whitespace and stripping leading zeros.
+/// Returns `None` for empty, zero-only, or non-digit values.
+pub fn normalize_numeric_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stripped = trimmed.trim_start_matches('0');
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
 /// Normalize AniDB `xml:lang` values (`x-jat` -> `ja-Latn`, `en` -> `en`, `ja` -> `ja`).
 pub fn normalize_lang(raw: &str) -> String {
     let trimmed = raw.trim();

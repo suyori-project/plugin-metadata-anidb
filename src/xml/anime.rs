@@ -14,7 +14,7 @@ use crate::xml::episodes::parse_episodes;
 use crate::xml::titles::parse_titles_container;
 use crate::xml::{
     child_text, derive_release_status, is_truthy_attr, map_anime_format, map_relation_type,
-    normalize_rating, parse_anidb_date,
+    normalize_numeric_id, normalize_rating, parse_anidb_date,
 };
 
 /// Options controlling how AniDB `<anime>` XML payloads are translated.
@@ -85,9 +85,12 @@ pub fn parse_anime_xml_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AniDbError::XmlParse("missing `id` attribute on `<anime>`".into()))?;
-    let _aid: u32 = aid_str.parse().map_err(|err| {
+    let aid: u32 = aid_str.parse().map_err(|err| {
         AniDbError::XmlParse(format!("invalid `<anime id=\"{aid_str}\">`: {err}"))
     })?;
+    if aid == 0 {
+        return Err(AniDbError::XmlParse("`<anime id>` must be positive".into()));
+    }
 
     let is_adult = is_truthy_attr(root.attribute("restricted"));
 
@@ -163,7 +166,7 @@ pub fn parse_anime_xml_with_options(
         external_ids: vec![ExternalId {
             provider: "anidb".to_owned(),
             domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
-            value: aid_str.to_owned(),
+            value: aid.to_string(),
             confidence: 1.0,
             source_plugin_id: source_plugin_id.to_owned(),
             ..Default::default()
@@ -274,11 +277,7 @@ fn parse_relations(root: Node<'_, '_>, source_plugin_id: &str) -> Vec<MediaRelat
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "anime")
     {
-        let Some(target_id) = anime
-            .attribute("id")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(target_id) = anime.attribute("id").and_then(normalize_numeric_id) else {
             continue;
         };
         let Some(rel_type) = anime.attribute("type").and_then(map_relation_type) else {
@@ -289,7 +288,7 @@ fn parse_relations(root: Node<'_, '_>, source_plugin_id: &str) -> Vec<MediaRelat
             target_external_id: MessageField::some(ExternalId {
                 provider: "anidb".to_owned(),
                 domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
-                value: target_id.to_owned(),
+                value: target_id,
                 confidence: 1.0,
                 source_plugin_id: source_plugin_id.to_owned(),
                 ..Default::default()

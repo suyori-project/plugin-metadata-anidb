@@ -10,7 +10,8 @@ use suyori_contracts::suyori::common::v1::{
 use suyori_contracts::suyori::plugin::v1::EpisodeMetadata;
 
 use crate::xml::{
-    child_text, map_episode_kind, normalize_lang, parse_anidb_date, parse_episode_number, xml_lang,
+    child_text, map_episode_kind, normalize_lang, normalize_numeric_id, parse_anidb_date,
+    parse_episode_number, xml_lang,
 };
 
 pub(crate) fn parse_episodes(root: Node<'_, '_>, source_plugin_id: &str) -> Vec<EpisodeMetadata> {
@@ -43,17 +44,14 @@ pub(crate) fn parse_episodes(root: Node<'_, '_>, source_plugin_id: &str) -> Vec<
         };
 
         let mut external_ids = Vec::new();
-        if let Some(eid) = ep_node
-            .attribute("id")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(eid) = ep_node.attribute("id").and_then(normalize_numeric_id) {
             external_ids.push(ExternalId {
                 provider: "anidb_episode".to_owned(),
                 domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
-                value: eid.to_owned(),
+                value: eid,
                 confidence: 1.0,
                 source_plugin_id: source_plugin_id.to_owned(),
+                globally_unique_episode_id: true,
                 ..Default::default()
             });
         }
@@ -101,7 +99,7 @@ pub(crate) fn parse_episodes(root: Node<'_, '_>, source_plugin_id: &str) -> Vec<
             canonical_media_id: String::new(),
             kind: EnumValue::from(kind),
             season_number: None,
-            episode_number,
+            episode_number: Some(episode_number),
             absolute_number: (kind == EpisodeKind::EPISODE_KIND_REGULAR).then_some(episode_number),
             external_ids,
             ..Default::default()
@@ -129,7 +127,7 @@ pub(crate) fn parse_episodes(root: Node<'_, '_>, source_plugin_id: &str) -> Vec<
             Some(v) if v == EnumValue::from(EpisodeKind::EPISODE_KIND_OTHER) => 6u8,
             _ => 7u8,
         };
-        let ep_num = ep_ref.map(|r| r.episode_number).unwrap_or(0);
+        let ep_num = ep_ref.and_then(|r| r.episode_number).unwrap_or(0);
         (kind_rank, ep_num)
     });
 

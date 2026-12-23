@@ -307,6 +307,7 @@ async fn mock_anidb_metadata_episodes_relations_and_caching() {
         vec![EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)]
     );
     assert_eq!(caps.supported_id_providers, vec!["anidb"]);
+    assert_eq!(caps.native_id_provider, "anidb");
     assert!(caps.supports_episodes);
     assert!(caps.supports_relations);
     assert!(caps.supports_artwork);
@@ -426,7 +427,7 @@ async fn mock_anidb_metadata_episodes_relations_and_caching() {
     );
     assert_eq!(episodes.len(), 7);
 
-    let summary: Vec<(EnumValue<EpisodeKind>, u32, Option<u32>)> = episodes
+    let summary: Vec<(EnumValue<EpisodeKind>, Option<u32>, Option<u32>)> = episodes
         .iter()
         .map(|ep| {
             let r = ep.episode_ref.as_option().expect("episode_ref");
@@ -438,25 +439,56 @@ async fn mock_anidb_metadata_episodes_relations_and_caching() {
         vec![
             (
                 EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR),
-                1,
+                Some(1),
                 Some(1)
             ),
             (
                 EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR),
-                12,
+                Some(12),
                 Some(12)
             ),
-            (EnumValue::from(EpisodeKind::EPISODE_KIND_SPECIAL), 1, None),
-            (EnumValue::from(EpisodeKind::EPISODE_KIND_CREDIT), 1, None),
-            (EnumValue::from(EpisodeKind::EPISODE_KIND_TRAILER), 1, None),
-            (EnumValue::from(EpisodeKind::EPISODE_KIND_PARODY), 2, None),
-            (EnumValue::from(EpisodeKind::EPISODE_KIND_OTHER), 1, None),
+            (
+                EnumValue::from(EpisodeKind::EPISODE_KIND_SPECIAL),
+                Some(1),
+                None
+            ),
+            (
+                EnumValue::from(EpisodeKind::EPISODE_KIND_CREDIT),
+                Some(1),
+                None
+            ),
+            (
+                EnumValue::from(EpisodeKind::EPISODE_KIND_TRAILER),
+                Some(1),
+                None
+            ),
+            (
+                EnumValue::from(EpisodeKind::EPISODE_KIND_PARODY),
+                Some(2),
+                None
+            ),
+            (
+                EnumValue::from(EpisodeKind::EPISODE_KIND_OTHER),
+                Some(1),
+                None
+            ),
         ]
     );
     // Preferred language ja-Latn sorted first on episode 1.
     assert_eq!(episodes[0].titles[0].language, "ja-Latn");
     assert_eq!(episodes[0].titles[0].value, "Tabidachi");
     assert_eq!(episodes[0].runtime_seconds, Some(24 * 60));
+    assert!(
+        episodes[0]
+            .episode_ref
+            .as_option()
+            .expect("ep0 ref")
+            .external_ids
+            .iter()
+            .any(|e| e.provider == "anidb_episode"
+                && e.value == "50001"
+                && e.globally_unique_episode_id)
+    );
 
     // 4. BatchGetMediaMetadata returns found items and skips NotFound gracefully.
     let batch = client
@@ -1063,4 +1095,187 @@ async fn memory_cache_enforces_max_entries_bound() {
         health.details.get("cached_entries").map(String::as_str),
         Some("2")
     );
+}
+
+#[test]
+fn episode_and_anime_external_ids_strip_leading_zeros_and_mark_global_scope() {
+    use suyori_plugin_metadata_anidb::xml::{normalize_numeric_id, parse_anime_xml};
+
+    assert_eq!(normalize_numeric_id("0050001").as_deref(), Some("50001"));
+    assert_eq!(normalize_numeric_id("000"), None);
+    assert_eq!(normalize_numeric_id("abc"), None);
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<anime id="01001" restricted="false">
+  <type>TV Series</type>
+  <relatedanime>
+    <anime id="00900" type="Prequel">Zero</anime>
+  </relatedanime>
+  <episodes>
+    <episode id="0050001">
+      <epno type="1">01</epno>
+      <title xml:lang="en">First</title>
+    </episode>
+  </episodes>
+</anime>"#;
+
+    let parsed = parse_anime_xml(xml, "https://cdn.anidb.net/images/main", "metadata_anidb")
+        .expect("parse leading-zero xml");
+    assert_eq!(parsed.metadata.external_ids[0].value, "1001");
+    assert_eq!(
+        parsed.metadata.relations[0]
+            .target_external_id
+            .as_option()
+            .expect("target")
+            .value,
+        "900"
+    );
+    let ep_ext = &parsed.episodes[0]
+        .episode_ref
+        .as_option()
+        .expect("ep ref")
+        .external_ids[0];
+    assert_eq!(ep_ext.provider, "anidb_episode");
+    assert_eq!(ep_ext.value, "50001");
+    assert!(ep_ext.globally_unique_episode_id);
+}
+
+#[tokio::test]
+async fn negative_cache_deduplicates_missing_anime_lookups() {
+    let mock = MockAniDbServer::start(HashMap::new()).await;
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        negative_cache_ttl: Duration::from_secs(60),
+        ..AniDbConfig::default()
+    };
+    let client = MetadataPluginServiceClient::new(
+        ServiceTransport::new(ConnectRpcService::new(build_router(config))),
+        client_config(),
+    );
+
+    for _ in 0..2 {
+        let err = client
+            .get_media_metadata(GetMediaMetadataRequest {
+                external_id: MessageField::some(anidb_ext_id("404404")),
+                ..Default::default()
+            })
+            .await
+            .expect_err("missing aid returns NotFound");
+        assert_eq!(err.code, ErrorCode::NotFound);
+    }
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        1,
+        "negative cache must prevent repeated upstream calls for missing aid"
+    );
+}
+
+#[tokio::test]
+async fn stale_memory_cache_serves_during_upstream_outage_and_batch_degrades_gracefully() {
+    let mut responses = HashMap::new();
+    responses.insert("1001".to_owned(), SAMPLE_ANIME_1001_XML.to_owned());
+    let statuses = HashMap::from([("5030".to_owned(), StatusCode::SERVICE_UNAVAILABLE)]);
+    let mock = MockAniDbServer::start_with_options(responses, statuses, Duration::ZERO).await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        cache_ttl: Duration::from_millis(25),
+        ban_cooldown: Duration::from_secs(60),
+        ..AniDbConfig::default()
+    };
+    let svc = ConnectRpcService::new(build_router(config));
+    let meta_client =
+        MetadataPluginServiceClient::new(ServiceTransport::new(svc.clone()), client_config());
+    let plugin_client = PluginServiceClient::new(ServiceTransport::new(svc), client_config());
+
+    // Populate cache for 1001, then let TTL expire.
+    meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            ..Default::default()
+        })
+        .await
+        .expect("populate cache");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Trigger 503 outage on uncached aid -> trips cooldown.
+    let err = meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("5030")),
+            ..Default::default()
+        })
+        .await
+        .expect_err("503 fails");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+
+    // Batch requesting stale 1001 + uncached 1002 returns stale 1001 instead of aborting!
+    let batch = meta_client
+        .batch_get_media_metadata(BatchGetMediaMetadataRequest {
+            external_ids: vec![anidb_ext_id("1001"), anidb_ext_id("1002")],
+            ..Default::default()
+        })
+        .await
+        .expect("batch serves stale entry during outage")
+        .into_view()
+        .to_owned_message()
+        .items;
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].external_ids[0].value, "1001");
+
+    let health = plugin_client
+        .health_check(HealthCheckRequest::default())
+        .await
+        .expect("health")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        health
+            .details
+            .get("stale_fallback_hits")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+#[tokio::test]
+async fn client_registration_error_surfaces_unhealthy_and_failed_precondition() {
+    let mut responses = HashMap::new();
+    responses.insert(
+        "1001".to_owned(),
+        "<error code=\"303\">Invalid client</error>".to_owned(),
+    );
+    let mock = MockAniDbServer::start(responses).await;
+
+    let config = AniDbConfig {
+        base_url: mock.base_url(),
+        min_request_interval: Duration::ZERO,
+        ..AniDbConfig::default()
+    };
+    let svc = ConnectRpcService::new(build_router(config));
+    let meta_client =
+        MetadataPluginServiceClient::new(ServiceTransport::new(svc.clone()), client_config());
+    let plugin_client = PluginServiceClient::new(ServiceTransport::new(svc), client_config());
+
+    let err = meta_client
+        .get_media_metadata(GetMediaMetadataRequest {
+            external_id: MessageField::some(anidb_ext_id("1001")),
+            ..Default::default()
+        })
+        .await
+        .expect_err("303 invalid client must fail");
+    assert_eq!(err.code, ErrorCode::FailedPrecondition);
+
+    let health = plugin_client
+        .health_check(HealthCheckRequest::default())
+        .await
+        .expect("health")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        health.state,
+        EnumValue::from(HealthState::HEALTH_STATE_UNHEALTHY)
+    );
+    assert!(health.details.contains_key("client_registration_error"));
 }

@@ -1,6 +1,8 @@
 //! ConnectRPC `PluginLifecycle` and `MetadataPluginService` implementation for AniDB.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use tokio::sync::RwLock;
 
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Struct;
@@ -42,6 +44,7 @@ struct AniDbInner {
     cache: AnimeCache,
     title_index: Vec<TitleIndexEntry>,
     title_dump_warning: Option<String>,
+    client_registration_error: RwLock<Option<String>>,
 }
 
 /// AniDB metadata plugin handler implementing both [`PluginLifecycle`] and
@@ -73,6 +76,7 @@ impl AniDbPlugin {
             PoliteRateLimiter::with_ban_cooldown(config.min_request_interval, config.ban_cooldown);
         let cache = AnimeCache::new(
             config.cache_ttl,
+            config.negative_cache_ttl,
             config.max_cache_entries,
             config.cache_dir.clone(),
         );
@@ -86,6 +90,7 @@ impl AniDbPlugin {
                 cache,
                 title_index,
                 title_dump_warning: None,
+                client_registration_error: RwLock::new(None),
             }),
         })
     }
@@ -117,6 +122,7 @@ impl AniDbPlugin {
             PoliteRateLimiter::with_ban_cooldown(config.min_request_interval, config.ban_cooldown);
         let cache = AnimeCache::new(
             config.cache_ttl,
+            config.negative_cache_ttl,
             config.max_cache_entries,
             config.cache_dir.clone(),
         );
@@ -130,6 +136,7 @@ impl AniDbPlugin {
                 cache,
                 title_index,
                 title_dump_warning,
+                client_registration_error: RwLock::new(None),
             }),
         }
     }
@@ -140,7 +147,8 @@ impl AniDbPlugin {
         };
         let image_base_url = self.inner.config.image_base_url.as_str();
 
-        self.inner
+        let result = self
+            .inner
             .cache
             .get_or_fetch(aid, image_base_url, PLUGIN_ID, parse_options, || {
                 fetch_anime_upstream(
@@ -152,7 +160,25 @@ impl AniDbPlugin {
                     parse_options,
                 )
             })
-            .await
+            .await;
+
+        match &result {
+            Ok(_) => {
+                if self.inner.client_registration_error.read().await.is_some() {
+                    *self.inner.client_registration_error.write().await = None;
+                }
+            }
+            Err(err) if err.code == ErrorCode::FailedPrecondition => {
+                *self.inner.client_registration_error.write().await = Some(
+                    err.message
+                        .clone()
+                        .unwrap_or_else(|| "AniDB client rejected".to_owned()),
+                );
+            }
+            Err(_) => {}
+        }
+
+        result
     }
 }
 
@@ -163,16 +189,31 @@ impl PluginLifecycle for AniDbPlugin {
 
     async fn health_check(&self) -> HealthReport {
         let cached_entries = self.inner.cache.memory_len();
+        let negative_cached_entries = self.inner.cache.negative_len();
+        let stale_hits = self.inner.cache.stale_hits();
         let active_ban = self.inner.rate_limiter.check_ban().await;
+        let active_backoff = self.inner.rate_limiter.check_backoff().await;
+        let client_reg_error = self.inner.client_registration_error.read().await.clone();
+        let client_name_warning = self.inner.config.client_name_warning();
 
-        let mut report = if let Some(ban) = &active_ban {
+        let mut report = if let Some(err) = &client_reg_error {
+            HealthReport::unhealthy(format!("AniDB client registration rejected: {err}"))
+        } else if let Some(ban) = &active_ban {
             HealthReport::degraded(format!(
                 "AniDB ban circuit breaker active ({}s remaining): {}",
                 ban.remaining.as_secs(),
                 ban.reason
             ))
+        } else if let Some(backoff) = &active_backoff {
+            HealthReport::degraded(format!(
+                "AniDB transient failure backoff active ({}s remaining): {}",
+                backoff.remaining.as_secs(),
+                backoff.reason
+            ))
         } else if let Some(warning) = &self.inner.title_dump_warning {
             HealthReport::degraded(format!("title dump failed to load: {warning}"))
+        } else if let Some(warning) = client_name_warning {
+            HealthReport::degraded(warning.to_owned())
         } else if let Err(err) = self.inner.config.validate() {
             HealthReport::unhealthy(err.to_string())
         } else {
@@ -187,10 +228,16 @@ impl PluginLifecycle for AniDbPlugin {
             )
             .with_detail("cached_entries", cached_entries.to_string())
             .with_detail(
+                "negative_cached_entries",
+                negative_cached_entries.to_string(),
+            )
+            .with_detail("stale_fallback_hits", stale_hits.to_string())
+            .with_detail(
                 "disk_cache_enabled",
                 self.inner.cache.cache_dir().is_some().to_string(),
             )
             .with_detail("ban_active", active_ban.is_some().to_string())
+            .with_detail("backoff_active", active_backoff.is_some().to_string())
             .with_detail(
                 "title_index_entries",
                 self.inner.title_index.len().to_string(),
@@ -198,6 +245,15 @@ impl PluginLifecycle for AniDbPlugin {
 
         if let Some(ban) = active_ban {
             report = report.with_detail("ban_remaining_secs", ban.remaining.as_secs().to_string());
+        }
+        if let Some(backoff) = active_backoff {
+            report = report.with_detail(
+                "backoff_remaining_secs",
+                backoff.remaining.as_secs().to_string(),
+            );
+        }
+        if let Some(err) = client_reg_error {
+            report = report.with_detail("client_registration_error", err);
         }
 
         report
@@ -226,6 +282,7 @@ impl MetadataPluginService for AniDbPlugin {
             supports_artwork: true,
             supports_search: !self.inner.title_index.is_empty(),
             max_batch_size: MAX_BATCH_SIZE,
+            native_id_provider: "anidb".to_owned(),
             ..Default::default()
         };
 
@@ -269,12 +326,17 @@ impl MetadataPluginService for AniDbPlugin {
             )));
         }
 
+        let mut seen = HashSet::with_capacity(req.external_ids.len());
         let mut aids = Vec::with_capacity(req.external_ids.len());
         for ext_id in &req.external_ids {
-            aids.push(parse_anidb_external_id(ext_id)?);
+            let aid = parse_anidb_external_id(ext_id)?;
+            if seen.insert(aid) {
+                aids.push(aid);
+            }
         }
 
         let mut items = Vec::with_capacity(aids.len());
+        let mut last_err = None;
         for aid in aids {
             match self.fetch_anime(aid).await {
                 Ok(mut parsed) => {
@@ -285,8 +347,28 @@ impl MetadataPluginService for AniDbPlugin {
                     items.push(parsed.metadata);
                 }
                 Err(err) if err.code == ErrorCode::NotFound => continue,
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ErrorCode::Unavailable | ErrorCode::ResourceExhausted
+                    ) =>
+                {
+                    tracing::warn!(
+                        aid,
+                        code = ?err.code,
+                        error = %err.message.as_deref().unwrap_or("unavailable"),
+                        "skipping unavailable AniDB entry during batch metadata fetch"
+                    );
+                    last_err = Some(err);
+                }
                 Err(err) => return Err(err),
             }
+        }
+
+        if items.is_empty()
+            && let Some(err) = last_err
+        {
+            return Err(err);
         }
 
         Ok(Response::new(BatchGetMediaMetadataResponse {

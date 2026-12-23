@@ -23,6 +23,8 @@ pub struct BanSnapshot {
     pub reason: String,
 }
 
+const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Default)]
 struct RateLimitState {
     last_request: Option<Instant>,
@@ -30,6 +32,10 @@ struct RateLimitState {
     banned_until_mono: Option<Instant>,
     banned_until_wall: Option<SystemTime>,
     ban_reason: Option<String>,
+    consecutive_transient_failures: u32,
+    backoff_until_mono: Option<Instant>,
+    backoff_until_wall: Option<SystemTime>,
+    backoff_reason: Option<String>,
 }
 
 /// Serializes outbound AniDB HTTP requests with a polite minimum spacing (default 1 req / 2s)
@@ -76,13 +82,18 @@ impl PoliteRateLimiter {
     /// Trip the ban circuit breaker for `ban_cooldown`, suppressing all further upstream fetches
     /// until the cooldown elapses.
     pub async fn trip_ban(&self, reason: impl Into<String>) {
-        if self.ban_cooldown.is_zero() {
+        self.trip_ban_for(self.ban_cooldown, reason).await;
+    }
+
+    /// Trip the ban circuit breaker for an explicit `duration` (e.g. from `Retry-After`).
+    pub async fn trip_ban_for(&self, duration: Duration, reason: impl Into<String>) {
+        if duration.is_zero() {
             return;
         }
         let now_mono = Instant::now();
         let now_wall = SystemTime::now();
-        let until_mono = now_mono + self.ban_cooldown;
-        let until_wall = now_wall + self.ban_cooldown;
+        let until_mono = now_mono + duration;
+        let until_wall = now_wall + duration;
         let reason = reason.into();
 
         let mut guard = self.state.lock().await;
@@ -96,6 +107,47 @@ impl PoliteRateLimiter {
         }
     }
 
+    /// Record a transient upstream failure and apply bounded exponential backoff based on
+    /// `min_request_interval`.
+    pub async fn record_transient_failure(&self, reason: impl Into<String>) {
+        let mut guard = self.state.lock().await;
+        guard.consecutive_transient_failures =
+            guard.consecutive_transient_failures.saturating_add(1);
+        if self.window.is_zero() {
+            return;
+        }
+        let shift = (guard.consecutive_transient_failures.saturating_sub(1)).min(8);
+        let delay = self
+            .window
+            .saturating_mul(1u32 << shift)
+            .min(MAX_TRANSIENT_BACKOFF);
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        guard.backoff_until_mono = Some(now_mono + delay);
+        guard.backoff_until_wall = Some(now_wall + delay);
+        guard.backoff_reason = Some(reason.into());
+    }
+
+    /// Reset transient backoff state after a successful upstream response.
+    pub async fn record_success(&self) {
+        let mut guard = self.state.lock().await;
+        guard.consecutive_transient_failures = 0;
+        guard.backoff_until_mono = None;
+        guard.backoff_until_wall = None;
+        guard.backoff_reason = None;
+    }
+
+    /// Return `Some(BanSnapshot)` if a transient failure backoff window is currently active.
+    pub async fn check_backoff(&self) -> Option<BanSnapshot> {
+        let mut guard = self.state.lock().await;
+        active_backoff(&mut guard)
+    }
+
+    /// Return the number of consecutive transient failures observed since the last success.
+    pub async fn consecutive_transient_failures(&self) -> u32 {
+        self.state.lock().await.consecutive_transient_failures
+    }
+
     /// Wait until the polite request window allows the next outbound request, then reserve a slot.
     ///
     /// Fails fast with `Err(BanSnapshot)` if the ban circuit breaker is active before or after
@@ -104,6 +156,9 @@ impl PoliteRateLimiter {
         let mut guard = self.state.lock().await;
         if let Some(ban) = active_ban(&mut guard) {
             return Err(ban);
+        }
+        if let Some(backoff) = active_backoff(&mut guard) {
+            return Err(backoff);
         }
         if !self.window.is_zero()
             && let Some(last) = guard.last_request
@@ -116,6 +171,9 @@ impl PoliteRateLimiter {
         if let Some(ban) = active_ban(&mut guard) {
             return Err(ban);
         }
+        if let Some(backoff) = active_backoff(&mut guard) {
+            return Err(backoff);
+        }
         guard.last_request = Some(Instant::now());
         guard.reset_at_wall = Some(SystemTime::now() + self.window);
         Ok(())
@@ -126,7 +184,7 @@ impl PoliteRateLimiter {
         let mut guard = self.state.lock().await;
         let now_wall = SystemTime::now();
 
-        if let Some(ban) = active_ban(&mut guard) {
+        if let Some(ban) = active_ban(&mut guard).or_else(|| active_backoff(&mut guard)) {
             return RateLimitBucket {
                 bucket_name: ANIDB_BUCKET_NAME.to_owned(),
                 limit: 1,
@@ -170,6 +228,30 @@ fn active_ban(state: &mut RateLimitState) -> Option<BanSnapshot> {
         .ban_reason
         .clone()
         .unwrap_or_else(|| "AniDB ban circuit breaker active".to_owned());
+    Some(BanSnapshot {
+        remaining,
+        reset_at,
+        reason,
+    })
+}
+
+fn active_backoff(state: &mut RateLimitState) -> Option<BanSnapshot> {
+    let until_mono = state.backoff_until_mono?;
+    let now_mono = Instant::now();
+    if now_mono >= until_mono {
+        state.backoff_until_mono = None;
+        state.backoff_until_wall = None;
+        state.backoff_reason = None;
+        return None;
+    }
+    let remaining = until_mono.saturating_duration_since(now_mono);
+    let reset_at = state
+        .backoff_until_wall
+        .unwrap_or_else(|| SystemTime::now() + remaining);
+    let reason = state
+        .backoff_reason
+        .clone()
+        .unwrap_or_else(|| "AniDB transient failure backoff active".to_owned());
     Some(BanSnapshot {
         remaining,
         reset_at,
